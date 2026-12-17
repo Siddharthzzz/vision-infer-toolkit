@@ -58,9 +58,10 @@ class TelemetrySummary:
     frac_sw_thermal: float
     frac_hw_throttle: float
     peak_used_mib: float
+    read_errors: int = 0  # failed NVML reads (samples missing from this trial)
 
 
-def summarize_samples(samples: list[Sample]) -> TelemetrySummary:
+def summarize_samples(samples: list[Sample], read_errors: int = 0) -> TelemetrySummary:
     if not samples:
         raise ValueError("no telemetry samples")
 
@@ -84,6 +85,7 @@ def summarize_samples(samples: list[Sample]) -> TelemetrySummary:
         frac_sw_thermal=float(np.mean((reasons & REASON_SW_THERMAL) != 0)),
         frac_hw_throttle=float(np.mean((reasons & HW_THROTTLE_MASK) != 0)),
         peak_used_mib=float(arr("used_mib").max()),
+        read_errors=read_errors,
     )
 
 
@@ -115,6 +117,8 @@ def trial_flags(
         flags.append("cooldown_timeout")
     if session.baseline_used_mib > BUSY_BASELINE_MIB:
         flags.append("busy_baseline")
+    if t.read_errors > 0:
+        flags.append("telemetry_error")
     return flags
 
 
@@ -130,6 +134,7 @@ class GpuMonitor:
         self.device_index = device_index
         self.period = 1.0 / hz
         self.samples: list[Sample] = []
+        self.read_errors = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -149,11 +154,22 @@ class GpuMonitor:
             used_mib=n.nvmlDeviceGetMemoryInfo(h).used / 2**20,
         )
 
+    def _try_read(self) -> None:
+        # WSL NVML occasionally returns NVML_ERROR_UNKNOWN for one query (seen 2026-12-17 in
+        # nvmlDeviceGetCurrentClocksEventReasons). A failed read must not kill the sampler or
+        # the trial: it is counted, and a trial with any failed read is flagged.
+        import pynvml as n
+
+        try:
+            self.samples.append(self._read())
+        except n.NVMLError:
+            self.read_errors += 1
+
     def _loop(self) -> None:
         # __enter__ already took the first sample, so wait one period before each read.
         nxt = time.perf_counter() + self.period
         while not self._stop.wait(max(0.0, nxt - time.perf_counter())):
-            self.samples.append(self._read())
+            self._try_read()
             nxt += self.period
 
     def __enter__(self) -> GpuMonitor:
@@ -161,7 +177,7 @@ class GpuMonitor:
 
         n.nvmlInit()
         self._handle = n.nvmlDeviceGetHandleByIndex(self.device_index)
-        self.samples.append(self._read())  # guarantees >= 1 sample, captures start temp
+        self._try_read()  # first sample: start temperature
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return self
@@ -170,10 +186,10 @@ class GpuMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
-        self.samples.append(self._read())  # guarantees an end sample
+        self._try_read()  # end sample
         import pynvml as n
 
         n.nvmlShutdown()
 
     def summary(self) -> TelemetrySummary:
-        return summarize_samples(self.samples)
+        return summarize_samples(self.samples, self.read_errors)

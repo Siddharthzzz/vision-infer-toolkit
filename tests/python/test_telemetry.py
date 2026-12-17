@@ -69,3 +69,30 @@ def test_gpu_monitor_samples_real_device():
     assert s.sm_clock_med_mhz > 0 and s.power_limit_min_w > 0
     assert 0 < s.temp_max_c < 110
     assert s.on_ac_all  # methodology requires AC; fails loudly on battery
+
+
+def test_failed_nvml_reads_flag_the_trial():
+    assert "telemetry_error" in trial_flags(summarize_samples([_s()], read_errors=1), _session())
+    assert trial_flags(summarize_samples([_s()], read_errors=0), _session()) == []
+
+
+@pytest.mark.gpu
+def test_gpu_monitor_survives_nvml_error(monkeypatch):
+    """A failing NVML read is counted and skipped; the sampler and the trial keep going."""
+    n = pytest.importorskip("pynvml")
+    from infer_toolkit.benchmark.telemetry import GpuMonitor
+
+    mon = GpuMonitor(hz=20)
+    real, calls = GpuMonitor._read, {"k": 0}
+
+    def flaky(self):
+        calls["k"] += 1
+        if calls["k"] == 3:
+            raise n.NVMLError(n.NVML_ERROR_UNKNOWN)
+        return real(self)
+
+    monkeypatch.setattr(GpuMonitor, "_read", flaky)
+    with mon:
+        time.sleep(0.5)
+    s = mon.summary()
+    assert s.read_errors == 1 and s.n_samples >= 7
