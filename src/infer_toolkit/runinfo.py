@@ -32,7 +32,11 @@ def git_commit() -> str:
         return subprocess.run(["git", *a], cwd=REPO_ROOT, capture_output=True, text=True).stdout
 
     sha = run("rev-parse", "--short", "HEAD").strip() or "none"
-    dirty = run("status", "--porcelain", "--untracked-files=no").strip()
+    # results/ holds measured data, not code: appending rows mid-run must not mark later
+    # phases "-dirty" (found 2026-12-17: every phase after the first was flagged).
+    dirty = run(
+        "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)results"
+    ).strip()
     return sha + ("-dirty" if dirty else "")
 
 
